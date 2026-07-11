@@ -1,5 +1,5 @@
 """
-The Bicycle Fundamental Diagram: Empirical Insights into Bicycle Flow for Sustainable Urban Mobility
+Quantifying Bicycle Flow Efficiency: Inference of the Fundamental Diagram from Experimental Observations
 -------------------------------------------
 Authors:        Shaimaa K. El-Baklish, Ying-Chuan Ni, Kevin Riehl, Anastasios Kouvelas, Michail A. Makridis
 Organization:   ETH Zürich, Switzerland, IVT - Institute for Transportation Planning and Systems

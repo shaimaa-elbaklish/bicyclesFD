@@ -187,7 +187,44 @@ def plot_history(history):
 
     plt.tight_layout()
     plt.show()
-    
+
+# #############################################################################
+# MAIN: Figure 3 (Time Headway Distributions for all videos)
+#       Using Proposed Method
+# #############################################################################
+all_time_headways = np.load('../data/CRB_Time_Headways_ALLVideos_V2.npy', allow_pickle=True)
+th = all_time_headways[:, 0]
+th = pd.Series(th).dropna().to_numpy()
+th = th.astype(np.float32)
+th = th[(th >= 0) & (th <= 50)]
+
+# Hoogendoorn and Daamen (2016), Eq. (7)--(11)
+
+Tprime = 5.0
+
+fig, axs = plt.subplots(1, 2, figsize=(8, 4))
+axs[0].hist(th, bins=1000, cumulative=-1, density=True, histtype='step')
+axs[0].axvline(x=Tprime, ymin=1e-04, ymax=10, color='red', linestyle='dashed', linewidth=1.5)
+axs[0].text(x=Tprime+0.5, y=5e-03, s='$T^{\\prime}$', fontweight='bold', color='red', fontsize=12)
+axs[0].set_yscale('log')
+axs[0].set_xlabel('Time Headway [s]')
+axs[0].set_ylabel('1 - CDF (log scale)')
+axs[0].set_xlim([0, 40])
+axs[0].set_ylim([5e-03, 1.5])
+
+axs[1].hist(th, bins=1000, density=True, histtype='step')
+axs[1].set_xlabel('Time Headway [s]')
+axs[1].set_ylabel('PDF')
+axs[1].set_xlim([0, 20])
+axs[1].set_ylim([0, 0.6])
+axs[1].legend(loc='upper right')
+
+fig.tight_layout()
+fig.savefig('../figures/Time_Headway_Survival_Function_Main.pdf', dpi=300, bbox_inches='tight')
+plt.show()
+
+sys.exit(1)
+
 # #############################################################################
 # MAIN: Figure 4 (Time Headway Distributions for all videos)
 #       Comparing Methods

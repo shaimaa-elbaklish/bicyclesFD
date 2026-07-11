@@ -1,5 +1,5 @@
 """
-The Bicycle Fundamental Diagram: Empirical Insights into Bicycle Flow for Sustainable Urban Mobility
+Quantifying Bicycle Flow Efficiency: Inference of the Fundamental Diagram from Experimental Observations
 -------------------------------------------
 Authors:        Shaimaa K. El-Baklish, Ying-Chuan Ni, Kevin Riehl, Anastasios Kouvelas, Michail A. Makridis
 Organization:   ETH Zürich, Switzerland, IVT - Institute for Transportation Planning and Systems
@@ -15,17 +15,24 @@ import os
 import gc
 import sys
 import random
-import pathlib
 import warnings
 warnings.simplefilter('ignore', RuntimeWarning) # Ignore all RuntimeWarnings
-warnings.simplefilter('ignore', UserWarning)
+warnings.simplefilter('ignore', UserWarning) # Ignore all UserWarning
 
 import numpy as np
-import pandas as pd
 import lmfit as lm
+import pandas as pd
 import matplotlib.pyplot as plt
 
+from outliers import smirnov_grubbs as grubbs
+
+from _logger import Logger
 from _constants import CRB_Config, SRF_Config
+from tools_data import compute_lane_coordinates
+from tools_data import determine_leader
+from tools_bfd import compute_bfd_pseudo_states
+from tools_bfd import aggregate_fd
+from tools_fd_calibration import calibrate_fd
 
 # #############################################################################
 # CONSTANTS
@@ -36,9 +43,73 @@ seed_value = 42
 random.seed(seed_value)
 np.random.seed(seed_value)
 
+# lane configurations
+LANE_CONFIGS  = {
+    'Lane Width = 2.5 m':  {'videos': CRB_Config.videos[:-3], 'width': 2.5},
+    'Lane Width = 3.75 m': {'videos': CRB_Config.videos[-3:],  'width': 3.75},
+}
+
+# Leader-Follower Pair Parameters:
+polarY_threshold         = 0.5    # Half width in lateral direction  (m)
+polarX_max_threshold_deg = 60     # Visibility range in longitudinal direction (deg)
+
+# for aggregation
+DELTA         = 1.0   # density bin width
+MIN_OBS_AGG   = 50    # for aggregated mean
+MAX_DENSITY   = 400
+
+# Logger
+log = None #Logger("17-05-2026", "CRB_FD_AggregationSensitivity")
+
+# ── global font sizes ─────────────────────────────────────────────────────────
+FS_TITLE   = 13   # subplot titles
+FS_LABEL   = 12   # axis labels
+FS_ANNOT   = 12   # annotations
+FS_TICK    = 11   # axis tick labels
+FS_LEGEND  = 10   # legend entries
+
+sys.exit(1)
 # #############################################################################
 # METHODS
 # #############################################################################
+# Assign lane config label
+def assign_lane(row):
+    for label, cfg in LANE_CONFIGS.items():
+        if row['Video'] in cfg['videos']:
+            return label
+    return None
+
+
+def plot_calibrated_fd(res, ax_q, color, dk_cg, dk_ff):
+    params = res.params
+    v_f   = float(params['v_f'].value)
+    delta = float(params['delta'].value)
+    k_cr  = float(params['k_cr'].value)
+    v_cr  = float(params['v_cr'].value)
+    w_    = float(params['w'].value)
+    k_j   = float(params['k_j'].value)
+    # Analytic peak of the free-flow Wu curve
+    if (v_f - v_cr) < 1e-3:
+        k_peak = k_cr
+        q_peak     = k_cr * v_cr
+    else:
+        k_peak = k_cr * (v_f / ((v_f - v_cr) * (1 + delta))) ** (1.0 / delta)
+        q_peak = k_peak * (v_f - (v_f - v_cr) * (k_peak / k_cr) ** delta)
+    kappa = np.linspace(0.01, k_j, 400)
+    v_ff = v_f - (v_f - v_cr) * (kappa / k_cr)**delta
+    q_ff = np.maximum(0, kappa *  v_ff)
+    
+    q_cg = np.maximum(0, -w_ * (kappa - k_j))
+    v_cg = q_cg / kappa
+    
+    cg_mask = (kappa >= max(k_cr, k_peak)-dk_cg)
+    ax_q.plot(kappa[cg_mask], q_cg[cg_mask], '--', color=color, lw=1.6, zorder=5)
+    
+    cg_mask = (kappa >= max(k_cr, k_peak)+dk_ff)
+    ax_q.plot(kappa[~cg_mask], q_ff[~cg_mask], '--', color=color, lw=1.6, zorder=5)
+    return ax_q
+    
+
 def compute_pseudo_states_pfd_N2(df, FPS=25.0, NGSIM_flag=False):  
     subdf = df.copy()
     subdf = subdf.sort_values(by=['Vehicle_ID', 'Frame_ID'], ascending=True)
@@ -75,23 +146,73 @@ def compute_pseudo_states_pfd_N2(df, FPS=25.0, NGSIM_flag=False):
     grouped = grouped.dropna()
     return grouped
 
+# #############################################################################
+# MAIN: Compute Pseudo-States for Leader-Follower Pair
+# #############################################################################
+override_save = False
+pfd_df_Kmax = None
+for video in CRB_Config.videos:
+    print(f"... Processing video {video}.")
+    counter = 0
+    for part in CRB_Config.video_parts_X[video]:
+        if log is not None:
+            log.section(f'=== VIDEO/PART = {video}_{part} ===')
+        traj_filename = f"../data/crb_traj/{video}_{part}_LF_VisThreshold{polarX_max_threshold_deg}.txt"
+        if override_save or not os.path.exists(traj_filename):
+            df = pd.read_csv(CRB_Config.data_root + f"{video}_{part}.txt")
+            df = compute_lane_coordinates(df)
+            
+            # ── NEW: compute and clip acceleration ────────────────────────────
+            grouped_vel = df.groupby(by='Vehicle_ID')
+            df['v_Accel'] = (grouped_vel['v_Vel']
+                             .diff(1)
+                             .shift(-1)
+                             .fillna(0) * CRB_Config.sampling_freq)
+            # Clip using Grubbs-derived bounds
+            outlier_idx = []
+            for bike_id in df['Vehicle_ID'].unique():
+                subdf_tmp = df[df['Vehicle_ID'] == bike_id].copy()
+                outs = grubbs.two_sided_test_outliers(
+                    subdf_tmp['v_Accel'].to_numpy(), alpha=0.05)
+                for out in outs:
+                    outlier_idx.append(
+                        subdf_tmp[subdf_tmp['v_Accel'] == out].index.values[0])
+            df_filtered_tmp = df.drop(index=outlier_idx)
+            max_accel = df_filtered_tmp['v_Accel'].max()
+            max_decel = df_filtered_tmp['v_Accel'].min()
+            df['v_Accel'] = df['v_Accel'].clip(lower=max_decel, upper=max_accel)
+            # ── END NEW ───────────────────────────────────────────────────────
+            
+            num_bikes = df['Vehicle_ID'].nunique()
+            df = determine_leader(
+                df, polarX_max_threshold=polarX_max_threshold_deg*np.pi/180,
+                #polarX_max_threshold=max(polarX_max_threshold_deg, 1.5*360/(num_bikes-1))*np.pi/180,
+                polarY_threshold=polarY_threshold, 
+                max_lane_width=CRB_Config.video_lane_widths[video]
+            )
+            
+            df.to_csv(traj_filename, index=False)
+        else:
+            df = pd.read_csv(traj_filename)
+        
+        pfd_df = compute_bfd_pseudo_states(
+            df, lane_width=CRB_Config.video_lane_widths[video], 
+            config=CRB_Config, log=log
+        )
+        pfd_df["Video"] = video
+        pfd_df["Video_Part"] = part
+        
+        if pfd_df_Kmax is None:
+            pfd_df_Kmax = pfd_df.copy()
+        else:
+            pfd_df_Kmax = pd.concat((pfd_df_Kmax, pfd_df))
+        
+        del pfd_df
+        counter += 1
+        print(f"... Processed video part {part}. Finished {counter}/{len(CRB_Config.video_parts_X[video])}.")
+gc.collect() 
 
-def aggregate_FD(ts_df, max_density=180.0, bin_width=0.3, min_observations=15):
-    ts_df['Density_Bin'] = pd.cut(x=ts_df['Density'], bins=np.arange(0, max_density, bin_width))
-    agg_df = ts_df.groupby(["Density_Bin"], observed=False).agg({
-        "Density": "mean", 
-        "Flow": "mean",
-        "Speed": "mean",
-        "Density_Bin": "count"
-    })
-    agg_df = agg_df.rename(
-        columns={"Density_Bin": "Num_Observations"}
-    )
-    agg_df = agg_df.dropna()
-    print(agg_df["Num_Observations"].min(), agg_df["Num_Observations"].max())
-    print(agg_df["Num_Observations"].mean(), agg_df["Num_Observations"].median())
-    agg_df = agg_df[agg_df["Num_Observations"] >= min_observations]
-    return agg_df
+# sys.exit(1)
 
 # #############################################################################
 # MAIN: Process SRF Dataset
@@ -106,10 +227,11 @@ for video in SRF_Config.videos_outer:
     else:
         pfd_df_all = pd.concat((pfd_df_all, pfd_df), ignore_index=True)
 del pfd_df
+pfd_df_all['Lane_Config'] = 'SRF'
 
-car_agg_df_outer = aggregate_FD(pfd_df_all, max_density=180.0, bin_width=0.3, min_observations=15)
+car_agg_df_outer = aggregate_fd(pfd_df_all, max_density=180.0, delta=0.3, min_obs=15)
 # plt.figure()
-# plt.scatter(car_agg_df_outer['Density'], car_agg_df_outer['Flow'])
+# plt.scatter(car_agg_df_outer['Density_Bin'], car_agg_df_outer['Flow_mean'])
 # plt.tight_layout()
 
 pfd_df_all = None
@@ -122,37 +244,47 @@ for video in SRF_Config.videos_inner:
     else:
         pfd_df_all = pd.concat((pfd_df_all, pfd_df), ignore_index=True)
 del pfd_df
+pfd_df_all['Lane_Config'] = 'SRF'
 
-car_agg_df_inner = aggregate_FD(pfd_df_all, max_density=180.0, bin_width=0.3, min_observations=25)
+car_agg_df_inner = aggregate_fd(pfd_df_all, max_density=180.0, delta=0.3, min_obs=25)
 # plt.figure()
-# plt.scatter(car_agg_df_inner['Density'], car_agg_df_inner['Flow'])
+# plt.scatter(car_agg_df_inner['Density_Bin'], car_agg_df_inner['Flow_mean'])
 # plt.tight_layout()
+    
+# #############################################################################
+# MAIN: Recompute Longitudinal-Oriented Variables for CRB data
+# #############################################################################
+df_crb = pfd_df_Kmax.copy()
+df_crb['Lane_Config'] = df_crb.apply(assign_lane, axis=1)
+df_crb = df_crb[df_crb['Lane_Config'].notna()]
+df_crb = df_crb[~df_crb['Tracking_Error']]
 
-# #############################################################################
-# MAIN: Load CRB dataset
-# #############################################################################
-pfd_df_all_bikes = pd.read_csv("../data/CRB_PseudoTrafficStates_ALLVideos_V2.txt")
-pfd_df_all_bikes = pfd_df_all_bikes.rename(
-    columns={'Density': 'Density_Norm', 'Flow': 'Flow_Norm'}
-)
-pfd_df_all_bikes['Density'] = -1
-pfd_df_all_bikes['Flow'] = -1
-for video, lane_width in CRB_Config.video_lane_widths.items():
-        pfd_df_all_bikes.loc[pfd_df_all_bikes['Video']==video, 'Density'] = pfd_df_all_bikes.loc[pfd_df_all_bikes['Video']==video, 'Density_Norm'] * lane_width
-        pfd_df_all_bikes.loc[pfd_df_all_bikes['Video']==video, 'Flow'] = pfd_df_all_bikes.loc[pfd_df_all_bikes['Video']==video, 'Flow_Norm'] * lane_width
+df_crb['Density'] = 1000.0 * df_crb['TTT_s'] / df_crb['Area']   # bic/m² -> bic/km/m
+df_crb['Flow']    = 3600.0 * df_crb['TTD_m'] / df_crb['Area']   # bic/m/s -> bic/h/m
+df_crb['Speed']   = df_crb['Flow'] / df_crb['Density']          # km/h
 
 # 2.5 m lane width
-bike_agg_df_outer = aggregate_FD(pfd_df_all_bikes[pfd_df_all_bikes['Video'].isin(CRB_Config.videos[:-3])], 
-                   max_density=400.0, bin_width=0.3, min_observations=50)
+bike_agg_df_outer = aggregate_fd(df_crb[df_crb['Lane_Config'] == 'Lane Width = 2.5 m'], 
+                                 MAX_DENSITY, DELTA, MIN_OBS_AGG)
 
 # 3.75 m lane width
-bike_agg_df_inner = aggregate_FD(pfd_df_all_bikes[pfd_df_all_bikes['Video'].isin(CRB_Config.videos[-3:])], 
-                   max_density=400.0, bin_width=0.3, min_observations=50)
-
+bike_agg_df_inner = aggregate_fd(df_crb[df_crb['Lane_Config'] == 'Lane Width = 3.75 m'], 
+                                 MAX_DENSITY, DELTA, MIN_OBS_AGG)
 
 # #############################################################################
-# MAIN: Make Transformations
+# MAIN: Transformations + Plot Comparisons
 # #############################################################################
+car_agg_df_inner = car_agg_df_inner.rename(columns={
+    'Density_Bin': 'Density', 'Flow_mean': 'Flow', 'Speed_mean': 'Speed'
+})
+bike_agg_df_outer = bike_agg_df_outer.rename(columns={
+    'Density_Bin': 'Density', 'Flow_mean': 'Flow', 'Speed_mean': 'Speed'
+})
+bike_agg_df_inner = bike_agg_df_inner.rename(columns={
+    'Density_Bin': 'Density', 'Flow_mean': 'Flow', 'Speed_mean': 'Speed'
+})
+
+
 # PASSENGER EFFICIENCY
 car_agg_df_inner['Density_Eff_Max'] = car_agg_df_inner['Density'] * 4
 car_agg_df_inner['Flow_Eff_Max'] = car_agg_df_inner['Flow'] * 4
@@ -182,9 +314,7 @@ bike_agg_df_inner['Density_Scaled'] = bike_agg_df_inner['Density'] * d0_bike
 bike_agg_df_inner['Flow_Scaled'] = bike_agg_df_inner['Flow'] * d0_bike / v0_bike
 bike_agg_df_inner['Speed_Scaled'] = bike_agg_df_inner['Speed'] / v0_bike
 
-# #############################################################################
-# MAIN: Make Big Figure
-# #############################################################################
+# PLOTTING
 fig, axs = plt.subplots(2, 3, figsize=(3*4, 2*4))
 
 fs_labels, fs_ticks, fs_title = 12, 12, 14
@@ -262,155 +392,7 @@ axs[1, 2].tick_params(axis='both', labelsize=fs_ticks)
 h, l = axs[0, 1].get_legend_handles_labels()
 h2, l2 = axs[0, 0].get_legend_handles_labels()
 h, l = h + [h2[-1]], l + [l2[-1]]
-fig.legend(h, l, bbox_to_anchor=(0.5, -0.05), loc='lower center', ncol=6, bbox_transform=fig.transFigure, fontsize=fs_ticks)
+fig.legend(h, l, bbox_to_anchor=(0.5, -0.08), loc='lower center', ncol=3, bbox_transform=fig.transFigure, fontsize=fs_ticks)
 fig.tight_layout()
 fig.savefig('../figures/BFD_CarsComparison_SRF.pdf', dpi=300, bbox_inches='tight')
-sys.exit(1)
-
-
-# #############################################################################
-# MAIN: Compare FDs: Original
-# #############################################################################
-fig, axs = plt.subplots(1, 2, figsize=(8, 4))
-axs[0].scatter(bike_agg_df_outer['Density'], bike_agg_df_outer['Flow'], label='Bicycles ($lw$ = 2.5 m)', alpha=0.25)
-axs[0].scatter(bike_agg_df_inner['Density'], bike_agg_df_inner['Flow'], label='Bicycles ($lw$ = 3.75 m)', alpha=0.25)
-axs[0].scatter(car_agg_df_inner['Density'], car_agg_df_inner['Flow'], label='Cars', alpha=0.5)
-axs[0].set_xlabel('Density [km$^{-1}$]')
-axs[0].set_ylabel('Flow [h$^{-1}$]$')
-# axs[0].legend()
-axs[0].set_ylim([0, 4000])
-
-axs[1].scatter(bike_agg_df_outer['Density'], bike_agg_df_outer['Speed'], label='Bicycles ($lw$ = 2.5 m)', alpha=0.25)
-axs[1].scatter(bike_agg_df_inner['Density'], bike_agg_df_inner['Speed'], label='Bicycles ($lw$ = 3.75 m)', alpha=0.25)
-axs[1].scatter(car_agg_df_inner['Density'], car_agg_df_inner['Speed'], label='Cars', alpha=0.5)
-axs[1].set_xlabel('Density [km$^{-1}$]')
-axs[1].set_ylabel('Speed [km/h]')
-# axs[1].legend()
-axs[1].set_ylim([0, 30])
-
-h, l = axs[0].get_legend_handles_labels()
-fig.legend(h, l, bbox_to_anchor=(0.5, 1.08), loc='upper center', ncol=3, bbox_transform=fig.transFigure)
-fig.tight_layout()
-fig.savefig('../figures/BFD_CarsComparison_Original.pdf', dpi=300, bbox_inches='tight')
-
-# #############################################################################
-# MAIN: Compare FDs: Space Utility Perspective
-# #############################################################################
-v0_car, d0_car = 20.0, (4.5 + 2)/1000.0
-v0_bike, d0_bike = 12.0, (1.8 + 1)/1000.0
-
-car_agg_df_inner['Density_Scaled'] = car_agg_df_inner['Density'] * d0_car
-car_agg_df_inner['Flow_Scaled'] = car_agg_df_inner['Flow'] * d0_car / v0_car
-car_agg_df_inner['Speed_Scaled'] = car_agg_df_inner['Speed'] / v0_car
-
-bike_agg_df_outer['Density_Scaled'] = bike_agg_df_outer['Density'] * d0_bike
-bike_agg_df_outer['Flow_Scaled'] = bike_agg_df_outer['Flow'] * d0_bike / v0_bike
-bike_agg_df_outer['Speed_Scaled'] = bike_agg_df_outer['Speed'] / v0_bike
-
-bike_agg_df_inner['Density_Scaled'] = bike_agg_df_inner['Density'] * d0_bike
-bike_agg_df_inner['Flow_Scaled'] = bike_agg_df_inner['Flow'] * d0_bike / v0_bike
-bike_agg_df_inner['Speed_Scaled'] = bike_agg_df_inner['Speed'] / v0_bike
-
-
-fig, axs = plt.subplots(1, 2, figsize=(8, 4))
-axs[0].scatter(bike_agg_df_outer['Density_Scaled'], bike_agg_df_outer['Flow_Scaled'], label='Bicycles ($lw$ = 2.5 m)', alpha=0.25)
-axs[0].scatter(bike_agg_df_inner['Density_Scaled'], bike_agg_df_inner['Flow_Scaled'], label='Bicycles ($lw$ = 3.75 m)', alpha=0.25)
-axs[0].scatter(car_agg_df_inner['Density_Scaled'], car_agg_df_inner['Flow_Scaled'], label='Cars', alpha=0.5)
-axs[0].set_xlabel('Scaled Density, $l_0 \\kappa$')
-axs[0].set_ylabel('Scaled Flow, $\\frac{l_0}{v_0} q$')
-# axs[0].legend()
-axs[0].set_ylim([0, 1.5])
-
-axs[1].scatter(bike_agg_df_outer['Density_Scaled'], bike_agg_df_outer['Speed_Scaled'], label='Bicycles ($lw$ = 2.5 m)', alpha=0.25)
-axs[1].scatter(bike_agg_df_inner['Density_Scaled'], bike_agg_df_inner['Speed_Scaled'], label='Bicycles ($lw$ = 3.75 m)', alpha=0.25)
-axs[1].scatter(car_agg_df_inner['Density_Scaled'], car_agg_df_inner['Speed_Scaled'], label='Cars', alpha=0.5)
-axs[1].set_xlabel('Scaled Density, $l_0 \\kappa $')
-axs[1].set_ylabel('Scaled Speed, $\\frac{v}{v_0}$')
-# axs[1].legend()
-axs[1].set_ylim([0, 1.5])
-
-h, l = axs[0].get_legend_handles_labels()
-fig.legend(h, l, bbox_to_anchor=(0.5, 1.08), loc='upper center', ncol=3, bbox_transform=fig.transFigure)
-fig.tight_layout()
-fig.savefig('../figures/BFD_CarsComparison_Space.pdf', dpi=300, bbox_inches='tight')
-
-# #############################################################################
-# MAIN: Compare FDs: Passenger Efficiency Perspective
-# #############################################################################
-car_agg_df_inner['Density_Eff_Max'] = car_agg_df_inner['Density'] * 4
-car_agg_df_inner['Flow_Eff_Max'] = car_agg_df_inner['Flow'] * 4
-car_agg_df_inner['Speed_Eff_Max'] = car_agg_df_inner['Speed']
-
-car_agg_df_inner['Density_Eff_Avg'] = car_agg_df_inner['Density'] * 1.5
-car_agg_df_inner['Flow_Eff_Avg'] = car_agg_df_inner['Flow'] * 1.5
-car_agg_df_inner['Speed_Eff_Avg'] = car_agg_df_inner['Speed']
-
-car_agg_df_inner['Density_Eff_Opt'] = car_agg_df_inner['Density'] * 2.5
-car_agg_df_inner['Flow_Eff_Opt'] = car_agg_df_inner['Flow'] * 2.5
-car_agg_df_inner['Speed_Eff_Opt'] = car_agg_df_inner['Speed']
-
-fig, axs = plt.subplots(1, 2, figsize=(8, 4))
-axs[0].scatter(bike_agg_df_outer['Density'], bike_agg_df_outer['Flow'], label='Bicycles ($lw$ = 2.5 m)', alpha=0.25)
-axs[0].scatter(bike_agg_df_inner['Density'], bike_agg_df_inner['Flow'], label='Bicycles ($lw$ = 3.75 m)', alpha=0.25)
-axs[0].scatter(car_agg_df_inner['Density_Eff_Max'], car_agg_df_inner['Flow_Eff_Max'], label='Cars ($N_p$ = 4)', alpha=0.5)
-axs[0].scatter(car_agg_df_inner['Density_Eff_Opt'], car_agg_df_inner['Flow_Eff_Opt'], label='Cars ($N_p$ = 2.5)', alpha=0.5)
-axs[0].scatter(car_agg_df_inner['Density_Eff_Avg'], car_agg_df_inner['Flow_Eff_Avg'], label='Cars ($N_p$ = 1.5)', alpha=0.5)
-axs[0].set_xlabel('Density, $\\kappa$ [passengers/km]')
-axs[0].set_ylabel('Flow, $q$ [passengers/h]')
-# axs[0].legend()
-axs[0].set_ylim([0, 6000])
-
-axs[1].scatter(bike_agg_df_outer['Density'], bike_agg_df_outer['Speed'], label='Bicycles ($lw$ = 2.5 m)', alpha=0.25)
-axs[1].scatter(bike_agg_df_inner['Density'], bike_agg_df_inner['Speed'], label='Bicycles ($lw$ = 3.75 m)', alpha=0.25)
-axs[1].scatter(car_agg_df_inner['Density_Eff_Max'], car_agg_df_inner['Speed_Eff_Max'], label='Cars ($N_p$ = 4)', alpha=0.5)
-axs[1].scatter(car_agg_df_inner['Density_Eff_Opt'], car_agg_df_inner['Speed_Eff_Opt'], label='Cars ($N_p$ = 2.5)', alpha=0.5)
-axs[1].scatter(car_agg_df_inner['Density_Eff_Avg'], car_agg_df_inner['Speed_Eff_Avg'], label='Cars ($N_p$ = 1.5)', alpha=0.5)
-axs[1].set_xlabel('Density, $\\kappa$ [passengers/km]')
-axs[1].set_ylabel('Speed, $v$ [km/h]')
-# axs[1].legend()
-axs[1].set_ylim([0, 30])
-
-h, l = axs[0].get_legend_handles_labels()
-fig.legend(h, l, bbox_to_anchor=(0.5, 1.08), loc='upper center', ncol=3, bbox_transform=fig.transFigure)
-fig.tight_layout()
-fig.savefig('../figures/BFD_CarsComparison_Passenger.pdf', dpi=300, bbox_inches='tight')
-
-# #############################################################################
-# MAIN: Compare FDs: Trip Efficiency Perspective
-# #############################################################################
-trip_length_car, trip_avg_speed_car = 12, 18
-trip_length_bike, trip_avg_speed_bike = 5, 10
-
-car_agg_df_inner['Density_Trip'] = car_agg_df_inner['Density_Scaled'] / trip_length_car * 1.5
-car_agg_df_inner['Flow_Trip'] = car_agg_df_inner['Flow_Scaled'] * trip_avg_speed_car / trip_length_car * 1.5
-car_agg_df_inner['Speed_Trip'] = car_agg_df_inner['Speed_Scaled'] * trip_avg_speed_car
-
-bike_agg_df_outer['Density_Trip'] = bike_agg_df_outer['Density_Scaled'] / trip_length_bike
-bike_agg_df_outer['Flow_Trip'] = bike_agg_df_outer['Flow_Scaled'] * trip_avg_speed_bike / trip_length_bike
-bike_agg_df_outer['Speed_Trip'] = bike_agg_df_outer['Speed_Scaled'] * trip_avg_speed_bike
-
-bike_agg_df_inner['Density_Trip'] = bike_agg_df_inner['Density_Scaled'] / trip_length_bike
-bike_agg_df_inner['Flow_Trip'] = bike_agg_df_inner['Flow_Scaled'] * trip_avg_speed_bike / trip_length_bike
-bike_agg_df_inner['Speed_Trip'] = bike_agg_df_inner['Speed_Scaled'] * trip_avg_speed_bike
-
-fig, axs = plt.subplots(1, 2, figsize=(8, 4))
-axs[0].scatter(bike_agg_df_outer['Density_Trip'], bike_agg_df_outer['Flow_Trip'], label='Bicycles ($lw$ = 2.5 m)', alpha=0.25)
-axs[0].scatter(bike_agg_df_inner['Density_Trip'], bike_agg_df_inner['Flow_Trip'], label='Bicycles ($lw$ = 3.75 m)', alpha=0.25)
-axs[0].scatter(car_agg_df_inner['Density_Trip'], car_agg_df_inner['Flow_Trip'], label='Cars', alpha=0.5)
-axs[0].set_xlabel('Density, $\\kappa$ [passenger/trip length]')
-axs[0].set_ylabel('Flow, $q$ [passenger/trip duration]')
-# axs[0].legend()
-axs[0].set_ylim([0, 3])
-
-axs[1].scatter(bike_agg_df_outer['Density_Trip'], bike_agg_df_outer['Speed_Trip'], label='Bicycles ($lw$ = 2.5 m)', alpha=0.25)
-axs[1].scatter(bike_agg_df_inner['Density_Trip'], bike_agg_df_inner['Speed_Trip'], label='Bicycles ($lw$ = 3.75 m)', alpha=0.25)
-axs[1].scatter(car_agg_df_inner['Density_Trip'], car_agg_df_inner['Speed_Trip'], label='Cars', alpha=0.5)
-axs[1].set_xlabel('Density, $\\kappa$ [passenger/trip length]')
-axs[1].set_ylabel('Speed, $v$ [km/h]')
-# axs[1].legend()
-axs[1].set_ylim([0, 30])
-
-h, l = axs[0].get_legend_handles_labels()
-fig.legend(h, l, bbox_to_anchor=(0.5, 1.08), loc='upper center', ncol=4, bbox_transform=fig.transFigure)
-fig.tight_layout()
-fig.savefig('../figures/BFD_CarsComparison_Trip.pdf', dpi=300, bbox_inches='tight')
+plt.show()
