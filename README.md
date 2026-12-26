@@ -41,12 +41,12 @@ For full methodological details, see the accompanying publication listed below.
 ## Publications
 ```
 Quantifying Bicycle Flow Efficiency: Inference of the Fundamental Diagram from Experimental Observations (2026).
-El-Baklish, S.K. and Riehl, K. and Ni, Y-C. and Ramseier, T. and Kouvelas, A. and Makridis, M.
+El-Baklish, S.K. and Riehl, K. and Ni, Y-C. and Kouvelas, A. and Makridis, M.
 (Submitted to Nature Communications)
 ```
 ```
 BikeZ-ETH – A Mass-Cycling Trajectory Dataset from a Controlled Experiment (2026).
-Riehl, K. and El-Baklish, S.K. and Ni, Y-C. and Ramseier, T. and Kouvelas, A. and Makridis, M.
+Riehl, K. and El-Baklish, S.K. and Ni, Y-C. and Kouvelas, A. and Makridis, M.
 (Accepted in Scientific Data)
 ```
 ```
