@@ -247,7 +247,7 @@ df_voronoi = vor_df_all.copy()
 df_voronoi['Lane_Config'] = df_voronoi.apply(assign_lane, axis=1)
 df_voronoi = df_voronoi[df_voronoi['Lane_Config'].notna()]
 
-fig, axes = plt.subplots(2, 2, figsize=(4*2, 4*2), sharex=True)
+fig, axes = plt.subplots(2, 2, figsize=(4*2, 3*2), sharex=True)
 row = 0
 for label, cfg in LANE_CONFIGS.items():
     df_lane = df[df['Lane_Config'] == label]
@@ -304,6 +304,6 @@ h, l = axes[0, 0].get_legend_handles_labels()
 fig.legend(h, l, bbox_to_anchor=(0.5, -0.05), loc='lower center', ncol=3, 
            bbox_transform=fig.transFigure, fontsize=FS_LEGEND)
 fig.tight_layout()
-# fig.savefig("../figures/BFD_Voronoi_SSD_Comparison_All.pdf", dpi=300, bbox_inches='tight')
-# fig.savefig("../figures/BFD_Voronoi_SSD_Comparison_All.png", dpi=300, bbox_inches='tight')
+fig.savefig("../figures/BFD_Voronoi_SSD_Comparison_All.pdf", dpi=300, bbox_inches='tight')
+fig.savefig("../figures/BFD_Voronoi_SSD_Comparison_All.png", dpi=300, bbox_inches='tight')
 plt.show()

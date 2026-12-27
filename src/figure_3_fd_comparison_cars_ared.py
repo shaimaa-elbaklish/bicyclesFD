@@ -68,6 +68,15 @@ FS_ANNOT   = 12   # annotations
 FS_TICK    = 11   # axis tick labels
 FS_LEGEND  = 10   # legend entries
 
+OCCUPANCIES = [1.0, 1.5, 2.0, 2.5, 3.0, 4.0]          # passengers per car
+CAR_LENGTHS_M = {'Short': 6.0, 'Nominal': 6.5, 'Long': 7.0}
+BIKE_LENGTHS_M = {'Short': 2.3, 'Nominal': 2.8, 'Long': 3.3}
+SCENARIOS = [  # (title, car length key, bicycle length key)
+    ('(i) Least Favorable to Bicycles', 'Long', 'Short'),
+    ('(ii) Nominal', 'Nominal', 'Nominal'),
+    ('(iii) Most Favorable to Bicycles', 'Short', 'Long'),
+]
+
 # #############################################################################
 # METHODS
 # #############################################################################
@@ -144,6 +153,84 @@ def compute_pseudo_states_pfd_N2(df, FPS=25.0, NGSIM_flag=False):
     
     grouped = grouped.dropna()
     return grouped
+
+
+def peak_capacity(agg_df, top_frac=0.05):
+    """Average peak capacity: mean of the highest binned flows."""
+    flow = agg_df['Flow'].dropna().sort_values(ascending=False)
+    n = max(3, int(np.ceil(top_frac * len(flow))))
+    return flow.iloc[:n].mean()
+
+
+def occupancy_sensitivity(car_df, bike_dfs, top_frac=0.05):
+    """Test A: passenger capacity of cars relative to bicycles."""
+    c_car = peak_capacity(car_df, top_frac)
+    rows = []
+    for name, bike_df in bike_dfs.items():
+        c_bike = peak_capacity(bike_df, top_frac)
+        row = {'Bicycles': name, 'Top fraction': top_frac,
+               'C_car [veh/h]': c_car, 'C_bike [bic/h]': c_bike}
+        row.update({f'Np={o}': o * c_car / c_bike for o in OCCUPANCIES})
+        row['Break-even Np'] = c_bike / c_car
+        rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def space_sensitivity(car_df, bike_dfs):
+    """Test B: maximum space utilization = maximum density x length."""
+    k_car = car_df['Density'].max()
+    rows = [{'Mode': 'Cars', 'Max density [1/km]': k_car,
+             **{k: k_car * L / 1000 for k, L in CAR_LENGTHS_M.items()}}]
+    for name, bike_df in bike_dfs.items():
+        k_bike = bike_df['Density'].max()
+        rows.append({'Mode': f'Bicycles, {name}', 'Max density [1/km]': k_bike,
+                     **{k: k_bike * L / 1000 for k, L in BIKE_LENGTHS_M.items()}})
+    out = pd.DataFrame(rows)
+    out['Least favorable ratio'] = out['Short'] / out.loc[0, 'Long']
+    out.loc[0, 'Least favorable ratio'] = np.nan
+    return out
+
+
+def plot_space_sensitivity(car_df, bike_dfs, v0_car, v0_bike=12.0, savepath=None):
+    """Scaled flow-density FDs for different assumed vehicle lengths."""
+    bike_colors = {'2.5 m': 'tab:blue', '3.75 m': 'tab:orange'}
+    fig, axs = plt.subplots(1, 3, figsize=(12, 4), sharex=True, sharey=True)
+
+    for ax, (title, car_key, bike_key) in zip(axs, SCENARIOS):
+        L_car, L_bike = CAR_LENGTHS_M[car_key], BIKE_LENGTHS_M[bike_key]
+
+        for name, bike_df in bike_dfs.items():
+            x = bike_df['Density'] * L_bike / 1000
+            y = bike_df['Flow'] * L_bike / 1000 / v0_bike
+            ax.scatter(x, y, s=18, alpha=0.3, color=bike_colors[name],
+                       label=f'Bicycles ($lw$ = {name})')
+            ax.axvline(x.max(), ls='--', lw=1.2, color=bike_colors[name])
+
+        x = car_df['Density'] * L_car / 1000
+        y = car_df['Flow'] * L_car / 1000 / v0_car
+        ax.scatter(x, y, s=18, alpha=0.5, color='tab:green', label='Cars')
+        ax.axvline(x.max(), ls='--', lw=1.2, color='tab:green')
+
+        # ax.set_title(f'{title}\nCars {L_car} m, bicycles {L_bike} m',
+        #              fontsize=12, fontweight='bold')
+        ax.set_title(title, fontsize=12, fontweight='bold', pad=24)
+        ax.text(0.5, 1.03,
+                rf'$L_0^{{\mathrm{{car}}}}$ = {L_car} m, '
+                rf'$L_0^{{\mathrm{{bic}}}}$ = {L_bike} m',
+                transform=ax.transAxes, ha='center', va='bottom', fontsize=11)
+        ax.set_xlabel('Scaled Density, $l_0 \\kappa$', fontsize=12)
+        ax.tick_params(labelsize=11)
+
+    axs[0].set_ylabel('Scaled Flow, $\\frac{l_0}{v_0} q$', fontsize=12)
+    axs[0].set_xlim(0, 1.25)
+    axs[0].set_ylim(0, 1.1)
+    handles, labels = axs[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc='lower center', ncol=3, fontsize=11,
+               bbox_to_anchor=(0.5, -0.07))
+    fig.tight_layout()
+    if savepath:
+        fig.savefig(savepath, dpi=300, bbox_inches='tight')
+    return fig
 
 # #############################################################################
 # MAIN: Compute Pseudo-States for Leader-Follower Pair
@@ -309,9 +396,9 @@ df_crb['Lane_Config'] = df_crb.apply(assign_lane, axis=1)
 df_crb = df_crb[df_crb['Lane_Config'].notna()]
 df_crb = df_crb[~df_crb['Tracking_Error']]
 
-# df_crb['Density'] = 1000.0 * df_crb['TTT_s'] / df_crb['Area']   # bic/m² -> bic/km/m
-# df_crb['Flow']    = 3600.0 * df_crb['TTD_m'] / df_crb['Area']   # bic/m/s -> bic/h/m
-# df_crb['Speed']   = df_crb['Flow'] / df_crb['Density']          # km/h
+df_crb['Density'] = 1000.0 * df_crb['TTT_s'] / df_crb['Area']   # bic/m² -> bic/km/m
+df_crb['Flow']    = 3600.0 * df_crb['TTD_m'] / df_crb['Area']   # bic/m/s -> bic/h/m
+df_crb['Speed']   = df_crb['Flow'] / df_crb['Density']          # km/h
 
 # 2.5 m lane width
 bike_agg_df_outer = aggregate_fd(df_crb[df_crb['Lane_Config'] == 'Lane Width = 2.5 m'], 
@@ -344,8 +431,8 @@ car_agg_df['Density_Eff_Avg'] = car_agg_df['Density'] * 1.5
 car_agg_df['Flow_Eff_Avg'] = car_agg_df['Flow'] * 1.5
 car_agg_df['Speed_Eff_Avg'] = car_agg_df['Speed']
 
-car_agg_df['Density_Eff_Opt'] = car_agg_df['Density'] * 2.0
-car_agg_df['Flow_Eff_Opt'] = car_agg_df['Flow'] * 2.0
+car_agg_df['Density_Eff_Opt'] = car_agg_df['Density'] * 2.5
+car_agg_df['Flow_Eff_Opt'] = car_agg_df['Flow'] * 2.5
 car_agg_df['Speed_Eff_Opt'] = car_agg_df['Speed']
 
 # SPACE UTILITY
@@ -363,6 +450,16 @@ bike_agg_df_outer['Speed_Scaled'] = bike_agg_df_outer['Speed'] / v0_bike
 bike_agg_df_inner['Density_Scaled'] = bike_agg_df_inner['Density'] * d0_bike
 bike_agg_df_inner['Flow_Scaled'] = bike_agg_df_inner['Flow'] * d0_bike / v0_bike
 bike_agg_df_inner['Speed_Scaled'] = bike_agg_df_inner['Speed'] / v0_bike
+
+
+# Sensitivity Tables
+bike_dfs = {'2.5 m': bike_agg_df_outer, '3.75 m': bike_agg_df_inner}
+sens_a = pd.concat([occupancy_sensitivity(car_agg_df, bike_dfs, f)
+                    for f in (0.05, 0.10)], ignore_index=True)
+sens_b = space_sensitivity(car_agg_df, bike_dfs)
+print(sens_a.round(2).to_string(index=False))
+print(sens_b.round(2).to_string(index=False))
+
 
 # PLOTTING
 fig, axs = plt.subplots(2, 3, figsize=(3*4, 2*4))
@@ -398,7 +495,7 @@ axs[1, 0].tick_params(axis='both', labelsize=fs_ticks)
 axs[0, 1].scatter(bike_agg_df_outer['Density'], bike_agg_df_outer['Flow'], label='Bicycles ($lw$ = 2.5 m)', alpha=0.25, color=b_col_2p5)
 axs[0, 1].scatter(bike_agg_df_inner['Density'], bike_agg_df_inner['Flow'], label='Bicycles ($lw$ = 3.75 m)', alpha=0.25, color=b_col_3p75)
 axs[0, 1].scatter(car_agg_df['Density_Eff_Max'], car_agg_df['Flow_Eff_Max'], label='Cars ($N_p$ = 4)', alpha=0.5, color=c_col_4)
-axs[0, 1].scatter(car_agg_df['Density_Eff_Opt'], car_agg_df['Flow_Eff_Opt'], label='Cars ($N_p$ = 2.0)', alpha=0.5, color=c_col_2p5)
+axs[0, 1].scatter(car_agg_df['Density_Eff_Opt'], car_agg_df['Flow_Eff_Opt'], label='Cars ($N_p$ = 2.5)', alpha=0.5, color=c_col_2p5)
 axs[0, 1].scatter(car_agg_df['Density_Eff_Avg'], car_agg_df['Flow_Eff_Avg'], label='Cars ($N_p$ = 1.5)', alpha=0.5, color=c_col_1p5)
 axs[0, 1].set_xlabel('Density, $\\kappa$ [passengers/km]', fontsize=fs_labels)
 axs[0, 1].set_ylabel('Flow, $q$ [passengers/h]', fontsize=fs_labels)
@@ -410,7 +507,7 @@ axs[0, 1].tick_params(axis='both', labelsize=fs_ticks)
 axs[1, 1].scatter(bike_agg_df_outer['Density'], bike_agg_df_outer['Speed'], label='Bicycles ($lw$ = 2.5 m)', alpha=0.25, color=b_col_2p5)
 axs[1, 1].scatter(bike_agg_df_inner['Density'], bike_agg_df_inner['Speed'], label='Bicycles ($lw$ = 3.75 m)', alpha=0.25, color=b_col_3p75)
 axs[1, 1].scatter(car_agg_df['Density_Eff_Max'], car_agg_df['Speed_Eff_Max'], label='Cars ($N_p$ = 4)', alpha=0.5, color=c_col_4)
-axs[1, 1].scatter(car_agg_df['Density_Eff_Opt'], car_agg_df['Speed_Eff_Opt'], label='Cars ($N_p$ = 2.0)', alpha=0.5, color=c_col_2p5)
+axs[1, 1].scatter(car_agg_df['Density_Eff_Opt'], car_agg_df['Speed_Eff_Opt'], label='Cars ($N_p$ = 2.5)', alpha=0.5, color=c_col_2p5)
 axs[1, 1].scatter(car_agg_df['Density_Eff_Avg'], car_agg_df['Speed_Eff_Avg'], label='Cars ($N_p$ = 1.5)', alpha=0.5, color=c_col_1p5)
 axs[1, 1].set_xlabel('Density, $\\kappa$ [passengers/km]', fontsize=fs_labels)
 axs[1, 1].set_ylabel('Speed, $v$ [km/h]', fontsize=fs_labels)
@@ -444,5 +541,10 @@ h2, l2 = axs[0, 0].get_legend_handles_labels()
 h, l = h + [h2[-1]], l + [l2[-1]]
 fig.legend(h, l, bbox_to_anchor=(0.5, -0.08), loc='lower center', ncol=3, bbox_transform=fig.transFigure, fontsize=fs_ticks)
 fig.tight_layout()
-fig.savefig('../figures/BFD_CarsComparison_ARED_V2.pdf', dpi=300, bbox_inches='tight')
+fig.savefig('../figures/BFD_CarsComparison_ARED.pdf', dpi=300, bbox_inches='tight')
+plt.show()
+
+
+plot_space_sensitivity(car_agg_df, bike_dfs, v0_car=25.0,
+                       savepath='../figures/Sensitivity_SpaceUtility_ARED.pdf')
 plt.show()

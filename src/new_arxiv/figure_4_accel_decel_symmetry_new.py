@@ -64,7 +64,7 @@ polarY_threshold         = 0.5    # Half width in lateral direction  (m)
 polarX_max_threshold_deg = 60     # Visibility range in longitudinal direction (deg)
 
 # for aggregation
-DELTA         = 2.0   # density bin width
+DELTA         = 1.0   # density bin width
 MIN_OBS_AGG   = 50    # for aggregated mean
 MAX_DENSITY   = 400
 
@@ -314,7 +314,7 @@ for r, lane in enumerate(lanes):
     ax = axes[r, 2]
     for state, st in state_styles.items():
         sub = aggregate_fd(df_lane[df_lane['Accel_State'] == state],
-                           MAX_DENSITY, 3*DELTA, 0.5*MIN_OBS_AGG)
+                           MAX_DENSITY, 6*DELTA, 0.5*MIN_OBS_AGG)
         ax.scatter(sub['Density_Bin'], sub['Flow_mean'],
                    c=st['color'], marker=st['marker'], s=10, alpha=0.8,
                    zorder=st['zorder'], label=state)

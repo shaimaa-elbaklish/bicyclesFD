@@ -183,7 +183,9 @@ def determine_leader(df_in, polarX_min_threshold: float = 5*np.pi/180, polarX_ma
                 (possible_leaders['Polar_X_Diff'] >= polarX_min_threshold)
             prec_idx = possible_leaders['Condition'].idxmax()
             prob_num = 1
-            if possible_leaders.loc[prec_idx, 'Polar_X_Diff'] > polarX_max_threshold:
+            # if possible_leaders.loc[prec_idx, 'Polar_X_Diff'] > polarX_max_threshold:
+            if (not possible_leaders['Condition'].any()) or \
+                (possible_leaders.loc[prec_idx, 'Polar_X_Diff'] > polarX_max_threshold):
                 # Go to problem (2)
                 if not possible_leaders['Condition'].any():
                     prob_num = 22 # Failure Mode B: No Lateral Match

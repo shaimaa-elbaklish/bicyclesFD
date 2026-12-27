@@ -32,7 +32,7 @@ from tools_data import compute_lane_coordinates
 from tools_data import determine_leader
 from tools_bfd import compute_bfd_pseudo_states
 from tools_bfd import aggregate_fd
-from tools_fd_calibration import calibrate_fd
+from tools_fd_calibration import calibrate_fd, compute_gof
 from tools_fd_calibration import _branch_split_kappa
 
 # #############################################################################
@@ -61,7 +61,7 @@ MAX_DENSITY   = 400
 
 bin_width_grid = [
     0.3, 0.5, 1, 1.5,
-    2, 2.5, 3, 3.5
+    2, 2.5, 3, 4
 ]
 
 min_obs_grid = [
@@ -70,7 +70,7 @@ min_obs_grid = [
 ]
 
 # Logger
-log = Logger("18-05-2026", "CRB_FD_AggregationSensitivity")
+log = Logger("26-12-2026", "CRB_FD_AggregationSensitivity")
 
 # #############################################################################
 # METHODS
@@ -231,16 +231,16 @@ for min_obs in min_obs_grid:
                                      color=colors[lane_label])
         if '2.5' in lane_label:
             res = calibrate_fd(agg, model='wu_cont', fixed={'k_j': 313.7},
-                               init={'k_cr': 197, 'v_f': 11.2, 'delta': 5, 'v_cr': 9.6, 'w': 16.2})
-            # res = calibrate_fd(agg, model='wu_cont', init={'k_cr': 90 if min_obs <= 50 else 110}, 
-            #                    fixed={'k_j': 313.7},
-            #                    method='differential_evolution', polish=True)
+                               init={'k_cr': 198.2, 'v_f': 11.1, 'delta': 5, 'v_cr': 9.6, 'w': 16.6})
+                               # init={'k_cr': 196.5, 'v_f': 11.2, 'delta': 5, 'v_cr': 9.6, 'w': 16.2})
+            # res = calibrate_fd(agg, model='wu_cont', init={'k_cr': 90}, 
+            #                    fixed={'k_j': 313.7})
         else:
             res = calibrate_fd(agg, model='wu_cont', fixed={'k_j': 317.5},
-                               init={'k_cr': 293, 'v_f': 11.5, 'delta': 2.2, 'v_cr': 6.4, 'w': 30.9})
+                               init={'k_cr': 300, 'v_f': 11.5, 'delta': 2, 'v_cr': 6.6, 'w': 28.2})
+                               # init={'k_cr': 293, 'v_f': 11.5, 'delta': 2.2, 'v_cr': 6.4, 'w': 30.9})
             # res = calibrate_fd(agg, model='wu_cont', init={'k_cr': 250}, 
-            #                    fixed={'k_j': 317.5},
-            #                    method='differential_evolution', polish=True)
+            #                    fixed={'k_j': 317.5})
         
         axes[figrow, figcol] = plot_calibrated_fd(res, axes[figrow, figcol], 
                                                   color=colors[lane_label],
@@ -296,17 +296,16 @@ for delta in bin_width_grid:
                                      color=colors[lane_label])
         if '2.5' in lane_label:
             res = calibrate_fd(agg, model='wu_cont', fixed={'k_j': 313.7},
-                               init={'k_cr': 196.5, 'v_f': 11.2, 'delta': 5, 'v_cr': 9.6, 'w': 16.2})
-            # res = calibrate_fd(agg, model='wu_cont', init={'k_cr': 90 if min_obs <= 50 else 110}, 
-            #                    fixed={'k_j': 313.7},
-            #                    method='differential_evolution', polish=True)
+                               init={'k_cr': 198.2, 'v_f': 11.1, 'delta': 5, 'v_cr': 9.6, 'w': 16.6})
+                               # init={'k_cr': 196.5, 'v_f': 11.2, 'delta': 5, 'v_cr': 9.6, 'w': 16.2})
+            # res = calibrate_fd(agg, model='wu_cont', init={'k_cr': 90}, 
+            #                    fixed={'k_j': 313.7})
         else:
             res = calibrate_fd(agg, model='wu_cont', fixed={'k_j': 317.5},
-                               init={'k_cr': 293, 'v_f': 11.5, 'delta': 2.2, 'v_cr': 6.4, 'w': 30.9})
+                               init={'k_cr': 300, 'v_f': 11.5, 'delta': 2, 'v_cr': 6.6, 'w': 28.2})
+                               # init={'k_cr': 293, 'v_f': 11.5, 'delta': 2.2, 'v_cr': 6.4, 'w': 30.9})
             # res = calibrate_fd(agg, model='wu_cont', init={'k_cr': 250}, 
-            #                    fixed={'k_j': 317.5},
-            #                    method='differential_evolution', polish=True)
-        
+            #                    fixed={'k_j': 317.5})
         
         axes[figrow, figcol] = plot_calibrated_fd(res, axes[figrow, figcol], 
                                                   color=colors[lane_label],
